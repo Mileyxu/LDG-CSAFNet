@@ -1,3 +1,18 @@
+# -*- coding: utf-8 -*-
+"""
+LDG-CSAFNet: training-free weak-scratch localisation with layer-difference-guided
+cross-scale fusion (LDCF), parameter-free SimAM attention and position-wise
+Ledoit-Wolf-regularised Gaussian modelling.
+
+Final model used in the paper:  --embed_mode ldcf --ldcf_variant full --gate simam --arch2
+  [FFM]   F* = F + BN(F). The per-channel BN mean/variance are estimated once on the
+          training embeddings and then frozen; testing, end-to-end timing and the
+          deployment threshold all reuse the same statistics.
+  [CALIB] --calib_ratio holds out a fraction of the defect-free training images; they are
+          used only to compute the label-free deployment threshold and are excluded from
+          the BN statistics and the Gaussian fitting (default 0 = no hold-out).
+  [ABL]   Every ablation variant removes exactly one component.
+"""
 import random
 from random import sample
 import argparse
@@ -25,6 +40,28 @@ from tqdm import tqdm
 from module.backbone.ResNet import ResNet
 import torchvision.models as models
 from module.cbam import ChannelGate, SpatialGate
+import torch
+
+
+def simam_energy(x, e_lambda=1e-4):
+    """Position-wise saliency from the SimAM energy: deviation of each neuron from its channel mean, averaged over channels -> (B,1,H,W). Parameter-free."""
+    n = x.shape[2] * x.shape[3] - 1
+    d = (x - x.mean(dim=[2, 3], keepdim=True)).pow(2)
+    y = d / (4 * (d.sum(dim=[2, 3], keepdim=True) / n + e_lambda)) + 0.5
+    return y.mean(dim=1, keepdim=True)
+
+
+class SimAM(torch.nn.Module):
+    """Parameter-free attention SimAM (Yang et al., ICML 2021). Weights are given in closed form by an energy function; no trainable parameters."""
+    def __init__(self, e_lambda=1e-4):
+        super().__init__()
+        self.e_lambda = e_lambda
+
+    def forward(self, x):
+        n = x.shape[2] * x.shape[3] - 1
+        d = (x - x.mean(dim=[2, 3], keepdim=True)).pow(2)
+        y = d / (4 * (d.sum(dim=[2, 3], keepdim=True) / n + self.e_lambda)) + 0.5
+        return x * torch.sigmoid(y)
 import matplotlib.pyplot as plt
 import matplotlib
 import random
@@ -87,7 +124,7 @@ def covariance_to_diag_precision_logdet(cov, reg_covar=1e-6):
 
 def fit_lw_gaussian_distribution(embedding_vectors, reg_covar=1e-6,
                                  covariance_mode='diag'):
-    """Fit a single Ledoit-Wolf shrinkage-regularized Gaussian at each spatial location."""
+    """Fit one Ledoit-Wolf shrinkage-regularised Gaussian at each spatial position."""
     B, C, H, W = embedding_vectors.size()
     features = embedding_vectors.view(B, C, H * W).detach().cpu().numpy()
     P = H * W
@@ -132,13 +169,12 @@ def fit_lw_gaussian_distribution(embedding_vectors, reg_covar=1e-6,
 def fit_gaussian_distribution(embedding_vectors, reg_covar=1e-6,
                               covariance_mode='diag', cov_method='lw'):
     """
-    Fit a single Gaussian at each spatial location. cov_method only switches the
-    covariance estimator, used for ablation:
-      'lw'        : Ledoit-Wolf shrinkage (current default)
-      'empirical' : empirical covariance + reg_covar*I (standard PaDiM; reg ~ 0.01 recommended)
-      'identity'  : covariance = identity -> Mahalanobis distance degenerates to Euclidean (lower-bound baseline)
-    When covariance_mode='diag', only the diagonal is used; 'full' uses the full covariance.
-    The scoring function compute_lw_gaussian_score is decoupled from this function and needs no changes.
+    Fit a single Gaussian at each spatial position. cov_method only changes the covariance estimator (for ablation):
+      'lw'        : Ledoit-Wolf shrinkage (default)
+      'empirical' : empirical covariance + reg_covar*I (standard PaDiM; use reg 0.01)
+      'identity'  : identity covariance -> Mahalanobis reduces to Euclidean distance (lower-bound control)
+    covariance_mode='diag' keeps only the diagonal; 'full' uses the full covariance.
+    The scoring function compute_lw_gaussian_score is independent of this function.
     """
     B, C, H, W = embedding_vectors.size()
     features = embedding_vectors.view(B, C, H * W).detach().cpu().numpy()
@@ -159,8 +195,7 @@ def fit_gaussian_distribution(embedding_vectors, reg_covar=1e-6,
         means_all[i] = X.mean(axis=0).astype(np.float32)
 
         if covariance_mode == 'diag':
-            # Diagonal mode: compute per-channel variance directly, avoiding a full C x C
-            # covariance for large dimensions (critical when d is large).
+            # diagonal mode: per-channel variance only, avoiding a full C x C covariance (important for large d)
             if cov_method == 'lw':
                 _, cov = fit_ledoit_wolf_mean_cov(X, reg_covar)
                 var = np.diag(cov)
@@ -198,9 +233,8 @@ def fit_gaussian_distribution(embedding_vectors, reg_covar=1e-6,
 
 
 def compute_lw_gaussian_score(embedding_vectors, distribution, chunk_size=512):
-    """Single-Gaussian Mahalanobis-distance scoring (GPU version, numerically identical to the
-    original numpy version). On the first call, distribution parameters (means/precisions) are
-    moved to device and cached into distribution, and reused for per-image inference."""
+    """Single-Gaussian Mahalanobis scoring (GPU version, numerically identical to the original numpy version).
+    Distribution parameters (means/precisions) are moved to the device and cached on the first call, then reused."""
     B, C, H, W = embedding_vectors.size()
     P = H * W
     chunk_size = max(1, int(chunk_size))
@@ -209,7 +243,7 @@ def compute_lw_gaussian_score(embedding_vectors, distribution, chunk_size=512):
     # features: (B, P, C) on device
     feats = embedding_vectors.view(B, C, P).permute(0, 2, 1).to(device).float()
 
-    # Cache distribution parameters to device (moved only once)
+    # cache distribution parameters on the device (moved only once)
     if distribution.get('_dev_cached', None) != str(device):
         distribution['_means_t'] = torch.as_tensor(distribution['means'], dtype=torch.float32, device=device)
         if diag:
@@ -236,8 +270,8 @@ def compute_lw_gaussian_score(embedding_vectors, distribution, chunk_size=512):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser('LDG-CSAFNe')  # mvtec_anomaly_detection
-    parser.add_argument('--data_path', type=str, default='/home/featurize/work/UFFDM/datasets/VisA')
+    parser = argparse.ArgumentParser('LDG-CSAFNet') #mvtec_anomaly_detection
+    parser.add_argument('--data_path', type=str, default='/home/featurize/work/UFFDM/datasets/mvtec_anomaly_detection')
     parser.add_argument('--save_path', type=str, default='/tmp/mvtec_result')
     parser.add_argument('--arch', type=str, choices=['resnet18', 'wide_resnet50_2', 'resnet50'], default='resnet50')
     parser.add_argument('--feature_dim', type=int, default=64,
@@ -253,22 +287,47 @@ def parse_args():
     parser.add_argument('--no_plot', action='store_true',
                         help='Skip per-image visualization to speed up ablation runs')
     parser.add_argument('--px_per_mm', type=float, default=None,
-                        help='Pixels per millimeter; when provided, draws a 1mm scale bar in the visualization (fill in for the aluminium data)')
+                        help='pixels per millimetre; if given, a 1 mm scale bar is drawn in the visualisations')
     parser.add_argument('--embed_mode', type=str, choices=['ldcf', 'padim'], default='ldcf',
-                        help='ldcf = current fusion (random untrained LDCF); padim = standard PaDiM concatenation of layer1+2+3')
+                        help='ldcf = proposed fusion (LDCF blocks with fixed random weights); padim = standard PaDiM concatenation of layer1+2+3')
     parser.add_argument('--dump_scores', action='store_true',
-                        help='Save per-class raw score maps/masks/labels/images as npz for offline analysis by evaluate_comment5.py')
+                        help='save the raw score maps / masks / labels / images of each class as npz for offline analysis with evaluate_comment5.py')
     parser.add_argument('--data_percent', type=float, default=1,
                         help='Percentage of training data to use (0~1)')
     parser.add_argument('--data_percentest', type=float, default=1,
-                        help='Percentage of training data to use (0~1)')
+                        help='Percentage of test data to use (0~1)')
     parser.add_argument('--seed', type=int, default=1024,
-                        help='Random seed: controls random dimension selection idx and LDCF initialization (use multiple seeds for ablation)')
+                        help='random seed: controls the random dimension selection idx and the LDCF initialisation (used for multi-seed ablations)')
     parser.add_argument('--ldcf_variant', type=str, default='full',
                         choices=['full', 'no_csaf', 'no_ldg', 'no_ffm', 'no_channel', 'no_spatial'],
-                        help='LDCF ablation variant (only effective when embed_mode=ldcf)')
+                        help='LDCF ablation variant (embed_mode=ldcf only): no_csaf = remove both attention operators (keep LDG); '
+                             'no_ldg = remove the layer-difference gate (attn=1); no_channel/no_spatial = remove one attention operator; no_ffm = remove FFM')
+    parser.add_argument('--gate', type=str, choices=['random', 'simam'], default='simam',
+                        help='attention at the two gate positions: simam = parameter-free SimAM (proposed); random = original randomly initialised ChannelGate/SpatialGate (control)')
+    parser.add_argument('--low_simam', action='store_true',
+                        help='add SimAM to the shallow branch after x3=conv2(fms_low), before the layer difference (explored variant, not used in the final model)')
+    parser.add_argument('--energy_ch', action='store_true',
+                        help='append the SimAM energy maps of the stem (fmap1) and layer1 (fmap3) as 2 extra channels, excluded from random selection (explored variant)')
+    parser.add_argument('--add_f3', action='store_true',
+                        help='add the output of LDCF block 3 (256 ch, H/4) back to layer1 (explored variant of the three-block cascade)')
+    parser.add_argument('--arch2', action='store_true',
+                        help='two-block structure (final model): A = cross-scale LDCF (layer2 -> layer1, transposed conv); B = same-scale LDCF (F_A -> stem, 1x1 conv); '
+                             'x_l1 = layer1 + F_A, x_stem = stem + F_B, with no upsampling-pooling round trip')
+    parser.add_argument('--arch2_ablate', type=str, choices=['none', 'noA', 'noB', 'noAB'], default='none',
+                        help='arch2 feedback ablation: noA = do not add F_map2 to layer1 (F_map2 still feeds block B); noB = do not add F_map1 to the stem; noAB = neither (w/o LDCF)')
+    parser.add_argument('--vis_pct', type=float, default=99.5,
+                        help='upper bound of the visualisation colour scale: this percentile of all test scores (lower bound set by --vis_low); affects figures only, not metrics')
+    parser.add_argument('--inset', type=str, choices=['both', 'none', 'only'], default='both',
+                        help='figures: both = two folders without / with zoomed insets; none = without insets only; only = with insets only')
+    parser.add_argument('--vis_low', type=float, default=1.0,
+                        help='lower bound of the visualisation colour scale: this percentile of all test scores (e.g. 50 gives a uniform dark-blue background); affects figures only')
+    parser.add_argument('--vis_ldg', action='store_true',
+                        help='export the difference map |x_h-x_l| and the gate A of the last LDCF block (same-scale block B in arch2) and report their means on scratches / background')
+    parser.add_argument('--calib_ratio', type=float, default=0.0,
+                        help='[CALIB] hold out this fraction of the defect-free training images, used only to compute the training-normal scores for the deployment threshold; '
+                             'they are excluded from the BN statistics and the Gaussian fitting. 0 = no hold-out')
     parser.add_argument('--time_infer', action='store_true',
-                        help='Measure end-to-end per-image inference time (backbone+fusion+scoring+upsampling+smoothing, bypassing cache); report mean ms per image')
+                        help='per-image end-to-end inference time (backbone + fusion + scoring + upsampling + smoothing, no cache), reported as mean ms per image')
     return parser.parse_args()
 
 
@@ -284,13 +343,19 @@ def conv3x3(in_planes, out_planes, stride=1):
 
 
 class LDCF(nn.Module):
-    def __init__(self, channels_high, channels_low, variant='full'):
+    def __init__(self, channels_high, channels_low, variant='full', gate='simam', low_simam=False, same_scale=False):
         super(LDCF, self).__init__()
         self.variant = variant
+        self.gate = gate
+        self.low_simam = low_simam
+        self.same_scale = same_scale   # True: use a 1x1 conv (self.conv1) instead of the transposed conv; resolution unchanged
+        self.keep = False              # True: keep the difference map and gate of this forward pass (for visualisation)
         self.deConv = nn.ConvTranspose2d(channels_high, channels_low, 2, stride=2)
 
         self.ChannelGate = ChannelGate(channels_high)
         self.SpatialGate = SpatialGate()
+        # the two random gates above are still created only to preserve the random-number order: with the same seed, deConv/conv2/diff_conv get the same random weights as the original model
+        self.simam = SimAM()
         self.conv1 = conv1x1(channels_high, channels_low)
         self.conv2 = conv3x3(channels_low, channels_low)
         self.relu = nn.ReLU(inplace=True)
@@ -305,22 +370,30 @@ class LDCF(nn.Module):
 
     def forward(self, fms_high, fms_low):
         v = self.variant
-        # ---- CSAF: channel gating -> upsampling -> spatial gating ----
-        # no_csaf: replace attention fusion with element-wise addition (neither gate recalibrates)
-        h = fms_high if v in ('no_channel', 'no_csaf') else self.ChannelGate(fms_high)
-        x1 = self.deConv(h)
+        # ---- CSAF: attention -> transform (upsampling) -> attention ----
+        # [ABL] no_csaf removes only the two attention operators and keeps the transform and LDG
+        cg = self.simam if self.gate == 'simam' else self.ChannelGate
+        sg = self.simam if self.gate == 'simam' else self.SpatialGate
+        h = fms_high if v in ('no_channel', 'no_csaf') else cg(fms_high)
+        x1 = self.conv1(h) if self.same_scale else self.deConv(h)
         if v not in ('no_spatial', 'no_csaf'):
-            x1 = self.SpatialGate(x1)
+            x1 = sg(x1)
 
         x3 = self.conv2(fms_low)
+        if self.low_simam:
+            x3 = self.simam(x3)          # SimAM on the shallow branch
         x3_resized = F.interpolate(x3, size=x1.shape[2:], mode='bilinear', align_corners=False)
 
-        # ---- LDG: layer-difference attention. With no_ldg / no_csaf it degenerates to plain addition (attn=1) ----
-        if v in ('no_ldg', 'no_csaf'):
+        # ---- LDG: layer-difference attention. Only no_ldg reduces it to plain addition (attn=1) ----
+        # [ABL] in the original code no_csaf also took this path (disabling LDG); it is now triggered only by no_ldg, so each variant removes one module
+        if v == 'no_ldg':
             out = x1 + x3_resized
         else:
             diff = torch.abs(x1 - x3_resized)
             attn = self.diff_conv(diff)
+            if self.keep:
+                self.last_diff = diff.mean(1, keepdim=True).detach().cpu()
+                self.last_attn = attn.detach().cpu()
             out = x1 + x3_resized * attn
 
         out = self.relu(out)
@@ -328,8 +401,8 @@ class LDCF(nn.Module):
 
 
 def group_reduce(x, out_ch):
-    """Deterministic grouped-average channel reduction: split channels into out_ch groups and average.
-    Parameter-free and backbone-agnostic. Requires the channel count of x to be divisible by out_ch."""
+    """Deterministic group-average channel reduction: split the channels into out_ch groups and average. Parameter-free and backbone-agnostic.
+    The number of channels of x must be divisible by out_ch."""
     B, C, H, W = x.size()
     assert C % out_ch == 0, "channel %d not divisible by %d" % (C, out_ch)
     return x.view(B, out_ch, C // out_ch, H, W).mean(dim=2)
@@ -337,19 +410,29 @@ def group_reduce(x, out_ch):
 
 @torch.no_grad()
 def build_embedding(fmap1, fmap2, fmap3, fmap4,
-                    ldcf1, ldcf2, ldcf3, bn,
-                    w_512_256, w_256_128, w_512_512, idx, variant='full'):
+                    ldcf1, ldcf2, ldcf3,
+                    w_512_256, w_256_128, w_512_512, idx, variant='full', energy=False, add_f3=False, arch2=False, arch2_ablate='none'):
     """
-    Fuse a batch of intermediate features into an embedding (entirely no_grad, computed on device).
-    Channel reduction is done entirely via deterministic grouped averaging (without borrowing
-    pretrained weights), so it works for both resnet50 / wide_resnet50_2.
+    Fuse the intermediate features of one batch into an embedding (no_grad, computed on the device).
+    All channel reductions use deterministic group averaging (no pretrained weights), so resnet50 and wide_resnet50_2 are both supported.
     Inputs (same shapes for both backbones):
       fmap1: stem maxpool  (64,  H/4)
-      fmap2: layer1        (256, H/4)  -> reduced to 64 inside the function
+      fmap2: layer1        (256, H/4)  -> reduced to 64 inside
       fmap3: layer1        (256, H/4)
       fmap4: layer2        (512, H/8)
     """
     H4 = fmap1.shape[2:]                      # layer1 resolution, e.g. 56x56
+    if arch2:
+        # two-block structure: stem / layer1 / layer2 each used once, no resolution round trip
+        F_A = ldcf3(fmap4, fmap3)                 # LDCF↑(layer2 -> layer1): 256, H/4
+        F_B = ldcf1(F_A, fmap1)                   # LDCF=(F_A -> stem):      64,  H/4
+        if arch2_ablate not in ('noA', 'noAB'):
+            fmap3 = fmap3 + F_A                   # x̂_l1
+        if arch2_ablate not in ('noB', 'noAB'):
+            fmap1 = fmap1 + F_B                   # x̂_stem
+        fmap2 = group_reduce(fmap3, 64)           # G(x̂_l1)
+        del F_A, F_B
+        return _embedding_tail(fmap1, fmap2, fmap3, fmap4, idx, energy)
     fmap2 = group_reduce(fmap2, 64)           # 256 -> 64, matching the fmap2 channels of the original pipeline
 
     fmap1_resized = F.interpolate(fmap1, scale_factor=4, mode='bilinear', align_corners=False)        # 64, H
@@ -360,15 +443,22 @@ def build_embedding(fmap1, fmap2, fmap3, fmap4,
     f_ldcf2 = ldcf2(f_ldcf3, fmap_cat12_resized)                                 # 128, H/2
     f_ldcf1 = ldcf1(f_ldcf2, fmap1_resized)                                      # 64,  H
     f_ldcf1 = F.max_pool2d(f_ldcf1, kernel_size=4, stride=4)                     # 64,  H/4
-    f_ldcf1 = F.interpolate(f_ldcf1, size=H4, mode='nearest')                    # align to layer1 resolution
+    f_ldcf1 = F.interpolate(f_ldcf1, size=H4, mode='nearest')                    # align to the layer1 resolution
+    if add_f3:
+        fmap3 = embedding_add(fmap3, f_ldcf3)                                    # x_fmap3_hat = Add(x_fmap3, F_map^(3))
     del f_ldcf3, f_ldcf2, fmap1_resized, fmap_cat12_resized
 
     fmap1 = embedding_add(fmap1, f_ldcf1)
-    # fmap1 = f_ldcf1
+    #fmap1 =  f_ldcf1
     del f_ldcf1
 
+    return _embedding_tail(fmap1, fmap2, fmap3, fmap4, idx, energy)
+
+
+def _embedding_tail(fmap1, fmap2, fmap3, fmap4, idx, energy=False):
+    """Shared multi-branch aggregation: concatenate F_out1/F_out3/F_out2 into 512 channels, select random dimensions, optional energy channels."""
     size1 = fmap1.size()[2:]
-    fmap_cat12 = embedding_concat(fmap1, fmap2)                                  # 128, H/4 (recomputed with the updated fmap1)
+    fmap_cat12 = embedding_concat(fmap1, fmap2)                                  # 128, H/4 (recomputed from the updated fmap1)
 
     fmap4_resized = F.interpolate(fmap4, size=size1, mode='nearest')             # 512, H/4
     fmap4_256 = group_reduce(fmap4_resized, 256)                                 # 512 -> 256
@@ -385,20 +475,62 @@ def build_embedding(fmap1, fmap2, fmap3, fmap4,
     fmap_cat1234 = embedding_concat(fmap_cat12add34, fmap_cat34_256)             # 512
     del fmap_cat12add34, fmap_cat34_256
 
-    # ---- FFM: 1x1 conv + BN fusion head. With no_ffm it is removed and the concatenation is used directly ----
-    if variant == 'no_ffm':
-        embedding = fmap_cat1234
-    else:
-        embedding = fmap_cat1234 + bn(fmap_cat1234)                              # 512
+    # [FFM] only the features before FFM are returned here (after selecting d random dimensions). FFM is applied in main()
+    # with BN statistics calibrated on the training set. Per-channel BN commutes with channel selection, so selecting first is equivalent and saves memory.
+    embedding = torch.index_select(fmap_cat1234, 1, idx)
     del fmap_cat1234
-
-    embedding = torch.index_select(embedding, 1, idx)
+    if energy:
+        # energy channels: the SimAM energy is modelled directly by the Gaussian model (not a multiplicative modulation)
+        embedding = torch.cat([embedding, simam_energy(fmap1), simam_energy(fmap3)], dim=1)
     return embedding
+
+
+class FFM(nn.Module):
+    """[FFM] forward fusion module: F* = F + BN(F).
+    The per-channel BN statistics are estimated once on the training embeddings (calibrate) and then kept in eval mode;
+    gamma=1 and beta=0 are left at their defaults and never trained."""
+    def __init__(self, channels):
+        super(FFM, self).__init__()
+        self.bn = nn.BatchNorm2d(channels)
+        self.bn.eval()
+
+    @torch.no_grad()
+    def calibrate(self, emb, chunk=64):
+        """emb: CPU tensor [N, C, H, W] (training set, before FFM). Mean and unbiased variance are accumulated in float64 chunks."""
+        C = emb.size(1)
+        s1 = torch.zeros(C, dtype=torch.float64)
+        s2 = torch.zeros(C, dtype=torch.float64)
+        n = 0
+        for i in range(0, emb.size(0), chunk):
+            e = emb[i:i + chunk].to(torch.float64)
+            s1 += e.sum(dim=(0, 2, 3))
+            s2 += (e * e).sum(dim=(0, 2, 3))
+            n += e.size(0) * e.size(2) * e.size(3)
+        mean = s1 / n
+        var = (s2 - n * mean * mean) / max(n - 1, 1)
+        var = torch.clamp(var, min=0.0)
+        self.bn.running_mean.copy_(mean.to(self.bn.running_mean))
+        self.bn.running_var.copy_(var.to(self.bn.running_var))
+        self.bn.eval()
+
+    def forward(self, x):
+        return x + self.bn(x)
+
+
+@torch.no_grad()
+def apply_ffm(ffm, emb, chunk=64):
+    """[FFM] apply FFM chunk-wise to an embedding tensor on the CPU (returned unchanged if ffm is None)."""
+    if ffm is None:
+        return emb
+    outs = []
+    for i in range(0, emb.size(0), chunk):
+        outs.append(ffm(emb[i:i + chunk].to(device)).cpu())
+    return torch.cat(outs, 0)
 
 
 @torch.no_grad()
 def build_embedding_padim(layer1, layer2, layer3, idx):
-    """Standard PaDiM embedding: concatenate layer1+layer2+layer3, then randomly select d dimensions."""
+    """Standard PaDiM embedding: concatenate layer1+layer2+layer3 and select d random dimensions."""
     emb = embedding_concat(layer1, layer2)
     emb = embedding_concat(emb, layer3)
     emb = torch.index_select(emb, 1, idx)
@@ -426,8 +558,8 @@ def main():
     if use_cuda:
         torch.cuda.manual_seed_all(args.seed)
 
-    # The embedding channel count depends on embed_mode:
-    #   ldcf  : fixed 512 channels after fusion
+    # number of embedding channels depends on embed_mode:
+    #   ldcf  : 512 channels after fusion
     #   padim : standard PaDiM, concatenation of layer1+layer2+layer3
     if args.embed_mode == 'padim':
         emb_dim = 448 if args.arch == 'resnet18' else 1792
@@ -436,14 +568,22 @@ def main():
     d = min(args.feature_dim, emb_dim)
     idx = torch.tensor(sample(range(0, emb_dim), d)).to(device)
 
-    # Only the ldcf mode needs these fusion modules (random weights, shared by train/test and set to eval)
-    ldcf1 = ldcf2 = ldcf3 = bn = None
-    w_512_256 = w_256_128 = w_512_512 = None   # deprecated: reduction switched to group_reduce, no longer borrows pretrained weights
+    # the fusion modules are needed only in ldcf mode (fixed random weights, shared by train/test, eval mode)
+    ldcf1 = ldcf2 = ldcf3 = None
+    w_512_256 = w_256_128 = w_512_512 = None   # deprecated: channel reduction now uses group_reduce, no pretrained weights
     if args.embed_mode == 'ldcf':
-        ldcf3 = LDCF(512, 256, variant=args.ldcf_variant).to(device).eval()
-        ldcf2 = LDCF(256, 128, variant=args.ldcf_variant).to(device).eval()
-        ldcf1 = LDCF(128, 64, variant=args.ldcf_variant).to(device).eval()
-        bn = nn.BatchNorm2d(512).to(device).eval()
+        ldcf3 = LDCF(512, 256, variant=args.ldcf_variant, gate=args.gate, low_simam=args.low_simam).to(device).eval()
+        if args.arch2:   # block A reuses ldcf3 (512->256); block B is a same-scale LDCF (256->64)
+            ldcf2 = None
+            ldcf1 = LDCF(256, 64, variant=args.ldcf_variant, gate=args.gate, low_simam=args.low_simam,
+                         same_scale=True).to(device).eval()
+        else:
+            ldcf2 = LDCF(256, 128, variant=args.ldcf_variant, gate=args.gate, low_simam=args.low_simam).to(device).eval()
+            ldcf1 = LDCF(128, 64, variant=args.ldcf_variant, gate=args.gate, low_simam=args.low_simam).to(device).eval()
+    # [FFM] BN acts only on the d selected dimensions; FFM is not used for the no_ffm ablation or in padim mode
+    ffm = None
+    if args.embed_mode == 'ldcf' and args.ldcf_variant != 'no_ffm':
+        ffm = FFM(d + (2 if args.energy_ch else 0)).to(device).eval()
 
     # set model's intermediate outputs
     outputs = []
@@ -476,7 +616,7 @@ def main():
         test_dataset = mvtec.MVTecDataset(args, class_name=class_name, is_train=False)
         test_dataloader = DataLoader(test_dataset, batch_size=32, pin_memory=True)
 
-        # Sample the training set by percentage
+        # sample a percentage of the training set
         full_dataset = train_dataloader.dataset
         data_len = len(full_dataset)
         used_len = int(data_len * args.data_percent)
@@ -486,14 +626,16 @@ def main():
 
         emb_train_path = os.path.join(
             args.save_path, 'temp_%s' % args.arch,
-            'emb_train_%s_%s_%s_s%d_D%d.pt' % (class_name, args.embed_mode, args.ldcf_variant, args.seed, d))
+            # [FFM] cache names include the training proportion p, so different proportions never share a cache
+            'v3_emb_train_%s_%s_%s_%s_s%d_D%d_p%g.pt' % (class_name, args.embed_mode, args.ldcf_variant, args.gate + ('_low' if args.low_simam else '') + ('_E' if args.energy_ch else '') + ('_F3' if args.add_f3 else '') + ('_A2' if args.arch2 else '') + ('' if args.arch2_ablate == 'none' else '_' + args.arch2_ablate),
+                                                    args.seed, d, args.data_percent))
         dist_path = os.path.join(
             args.save_path, 'temp_%s' % args.arch,
-            'dist_%s_%s_%s_%s_%s_s%d_reg%.0e_D%d.pkl' % (
-                class_name, args.embed_mode, args.ldcf_variant, args.covariance_mode,
-                args.cov_method, args.seed, args.gmm_reg_covar, d))
+            'v3_dist_%s_%s_%s_%s_%s_%s_s%d_reg%.0e_D%d_p%g_c%g.pkl' % (
+                class_name, args.embed_mode, args.ldcf_variant, args.gate + ('_low' if args.low_simam else '') + ('_E' if args.energy_ch else '') + ('_F3' if args.add_f3 else '') + ('_A2' if args.arch2 else '') + ('' if args.arch2_ablate == 'none' else '_' + args.arch2_ablate), args.covariance_mode,
+                args.cov_method, args.seed, args.gmm_reg_covar, d, args.data_percent, args.calib_ratio))
 
-        # ---- 1) Load/build training embedding: once cached, different cov_methods reuse the same copy to ensure a fair comparison ----
+        # ---- 1) load/build training embeddings: cached, shared by different cov_method runs for a fair comparison ----
         if os.path.exists(emb_train_path):
             embedding_vectors = torch.load(emb_train_path, weights_only=False)
         else:
@@ -505,16 +647,41 @@ def main():
                     emb = build_embedding_padim(outputs[0], outputs[1], outputs[2], idx)
                 else:
                     emb = build_embedding(outputs[0], outputs[1], outputs[2], outputs[3],
-                                          ldcf1, ldcf2, ldcf3, bn,
+                                          ldcf1, ldcf2, ldcf3,
                                           w_512_256, w_256_128, w_512_512, idx,
-                                          variant=args.ldcf_variant)
+                                          variant=args.ldcf_variant, energy=args.energy_ch, add_f3=args.add_f3, arch2=args.arch2, arch2_ablate=args.arch2_ablate)
                 embedding_list.append(emb.cpu())
                 outputs = []
             embedding_vectors = torch.cat(embedding_list, 0)
             del embedding_list
             torch.save(embedding_vectors, emb_train_path)
 
-        # ---- 2) Fit a single Gaussian using the chosen covariance estimator ----
+        # ---- [CALIB] split the training embeddings into a fitting set and a held-out calibration set (fixed by seed) ----
+        n_all = embedding_vectors.size(0)
+        n_calib = int(round(n_all * args.calib_ratio)) if args.calib_ratio > 0 else 0
+        n_calib = min(n_calib, max(n_all - 2, 0))          # keep at least 2 fitting images
+        if n_calib > 0:
+            g = torch.Generator().manual_seed(args.seed)
+            perm = torch.randperm(n_all, generator=g)
+            calib_vectors = embedding_vectors[perm[:n_calib]]
+            embedding_vectors = embedding_vectors[perm[n_calib:]]
+            # record the calibration file names (same order as calib_vectors / train_amaps) for visual inspection of outlier calibration images
+            src = getattr(full_dataset, 'x', None)
+            calib_names = [str(src[indices[j]]) for j in perm[:n_calib].tolist()] if src is not None else []
+        else:
+            calib_vectors = None
+            calib_names = []
+        print('| %s | fit images: %d | held-out calibration images: %d |' % (
+            class_name, embedding_vectors.size(0), n_calib))
+
+        # ---- [FFM] estimate the BN statistics on the fitting set only, then apply FFM (test set not involved) ----
+        if ffm is not None:
+            ffm.calibrate(embedding_vectors)
+            embedding_vectors = apply_ffm(ffm, embedding_vectors)
+            if calib_vectors is not None:
+                calib_vectors = apply_ffm(ffm, calib_vectors)
+
+        # ---- 2) fit the single Gaussians with the selected covariance estimator ----
         if os.path.exists(dist_path):
             print('load distribution from: %s' % dist_path)
             with open(dist_path, 'rb') as f:
@@ -529,10 +696,12 @@ def main():
             with open(dist_path, 'wb') as f:
                 pickle.dump(train_outputs, f)
 
-        # ---- Training-set normal-image scores (for the label-free deployment threshold: 99th percentile of training-normal) ----
+        # ---- scores of the defect-free training images (for the label-free deployment threshold: 99th percentile of training-normal scores) ----
         train_amaps = None
         if args.dump_scores:
-            tr_dist = compute_lw_gaussian_score(embedding_vectors, train_outputs,
+            # [CALIB] if a hold-out set exists, score it (a true held-out set); otherwise fall back to scoring the fitting set itself
+            score_src = calib_vectors if calib_vectors is not None else embedding_vectors
+            tr_dist = compute_lw_gaussian_score(score_src, train_outputs,
                                                 chunk_size=args.score_chunk_size)
             train_amaps = torch.tensor(tr_dist)
             train_amaps = F.interpolate(train_amaps.unsqueeze(1), size=(224, 224),
@@ -540,13 +709,18 @@ def main():
             for ti in range(train_amaps.shape[0]):
                 train_amaps[ti] = gaussian_filter(train_amaps[ti], sigma=2)
             train_amaps = train_amaps.astype(np.float32)
-        del embedding_vectors
+            if calib_names:
+                cmax = train_amaps.reshape(train_amaps.shape[0], -1).max(1)
+                print('| calibration images sorted by max score (top 10) |')
+                for j in np.argsort(cmax)[::-1][:10]:
+                    print('    %.1f  %s' % (cmax[j], calib_names[j]))
+        del embedding_vectors, calib_vectors
 
         gt_list = []
         gt_mask_list = []
         test_imgs = []
 
-        # Sample the test set by percentage
+        # sample a percentage of the test set
         full_dataset = test_dataloader.dataset
         data_len = len(full_dataset)
         used_len = int(data_len * args.data_percentest)
@@ -554,11 +728,16 @@ def main():
         subset = Subset(full_dataset, indices)
         test_dataloader = torch.utils.data.DataLoader(subset, batch_size=test_dataloader.batch_size, shuffle=False)
 
-        # ===== Load/build test embedding (cached together with labels/masks/images for instant ablation loading) =====
+        # ===== load/build test embeddings (cached together with labels/masks/images for fast reloading in ablations) =====
         emb_test_path = os.path.join(
             args.save_path, 'temp_%s' % args.arch,
-            'emb_test_%s_%s_%s_s%d_D%d.pt' % (class_name, args.embed_mode, args.ldcf_variant, args.seed, d))
-        if os.path.exists(emb_test_path):
+            'v4_emb_test_%s_%s_%s_%s_s%d_D%d_t%g.pt' % (class_name, args.embed_mode, args.ldcf_variant,
+                                                   args.gate + ('_low' if args.low_simam else '') + ('_E' if args.energy_ch else '') + ('_F3' if args.add_f3 else '') + ('_A2' if args.arch2 else '') + ('' if args.arch2_ablate == 'none' else '_' + args.arch2_ablate),
+                                                   args.seed, d, args.data_percentest))
+        ldg_diff, ldg_attn = [], []
+        if args.vis_ldg and args.embed_mode == 'ldcf':
+            ldcf1.keep = True            # last LDCF block (arch2: same-scale block B, resolution H/4)
+        if os.path.exists(emb_test_path) and not args.vis_ldg:
             bundle = torch.load(emb_test_path, weights_only=False)
             embedding_vectors = bundle['emb']
             test_imgs = bundle['imgs']
@@ -579,15 +758,21 @@ def main():
                     emb = build_embedding_padim(outputs[0], outputs[1], outputs[2], idx)
                 else:
                     emb = build_embedding(outputs[0], outputs[1], outputs[2], outputs[3],
-                                          ldcf1, ldcf2, ldcf3, bn,
+                                          ldcf1, ldcf2, ldcf3,
                                           w_512_256, w_256_128, w_512_512, idx,
-                                          variant=args.ldcf_variant)
+                                          variant=args.ldcf_variant, energy=args.energy_ch, add_f3=args.add_f3, arch2=args.arch2, arch2_ablate=args.arch2_ablate)
                 test_embedding_list.append(emb.cpu())
+                if args.vis_ldg and args.embed_mode == 'ldcf' and args.ldcf_variant != 'no_ldg':
+                    ldg_diff.append(ldcf1.last_diff)
+                    ldg_attn.append(ldcf1.last_attn)
                 outputs = []
             embedding_vectors = torch.cat(test_embedding_list, 0)
             del test_embedding_list
             torch.save({'emb': embedding_vectors, 'imgs': test_imgs, 'gt': gt_list,
                         'mask': gt_mask_list, 'size': img_size}, emb_test_path)
+
+        # [FFM] test embeddings use the same BN statistics calibrated on the training set (the cache stores features before FFM)
+        embedding_vectors = apply_ffm(ffm, embedding_vectors)
 
         # calculate distance matrix
         inference_start = time.time()
@@ -612,7 +797,7 @@ def main():
         print('{} inference time: total {:.3f}s | per-image {:.2f} ms (scoring stage, {} imgs)'.format(
             class_name, inference_time, per_image_ms, n_test))
 
-        # ---- End-to-end per-image inference timing (backbone + fusion + scoring + upsampling + smoothing), bypassing cache ----
+        # ---- per-image end-to-end inference timing (backbone + fusion + scoring + upsampling + smoothing), no cache ----
         e2e_ms = float('nan')
         if args.time_infer:
             per_times = []
@@ -628,9 +813,11 @@ def main():
                         emb1 = build_embedding_padim(outputs[0], outputs[1], outputs[2], idx)
                     else:
                         emb1 = build_embedding(outputs[0], outputs[1], outputs[2], outputs[3],
-                                               ldcf1, ldcf2, ldcf3, bn,
+                                               ldcf1, ldcf2, ldcf3,
                                                w_512_256, w_256_128, w_512_512, idx,
-                                               variant=args.ldcf_variant)
+                                               variant=args.ldcf_variant, energy=args.energy_ch, add_f3=args.add_f3, arch2=args.arch2, arch2_ablate=args.arch2_ablate)
+                        if ffm is not None:          # [FFM] end-to-end timing includes FFM
+                            emb1 = ffm(emb1)
                 d1 = compute_lw_gaussian_score(emb1, train_outputs, chunk_size=args.score_chunk_size)
                 d1 = torch.tensor(d1)
                 sm = F.interpolate(d1.unsqueeze(1), size=img_size, mode='bilinear',
@@ -639,7 +826,7 @@ def main():
                 if use_cuda:
                     torch.cuda.synchronize()
                 outputs = []
-                if ti >= warmup:                       # skip the first few warm-up images
+                if ti >= warmup:                       # skip the first warm-up images
                     per_times.append(time.time() - t0)
             if per_times:
                 e2e_ms = float(np.mean(per_times) * 1000.0)
@@ -661,7 +848,8 @@ def main():
         fig_img_rocauc.plot(fpr, tpr, label='%s img_ROCAUC: %.3f' % (class_name, img_roc_auc), linewidth=4)
 
         # get optimal threshold
-        gt_mask = np.asarray(gt_mask_list)
+        # binarise masks: in some datasets (e.g. MTDD) resized masks contain values between 0 and 1, whereas the metrics require {0,1}
+        gt_mask = (np.asarray(gt_mask_list) > 0.5).astype(np.uint8)
         precision, recall, thresholds = precision_recall_curve(gt_mask.flatten(), scores.flatten())
         a = 2 * precision * recall
         b = precision + recall
@@ -678,17 +866,17 @@ def main():
         f1 = calculate_f1_score(gt_mask.flatten(), predictions.flatten())
         print('F1 Score:', f1)
 
-        gt_mask_np = np.asarray(gt_mask_list).squeeze(1).astype(np.uint8)
+        gt_mask_np = gt_mask.squeeze(1)
         aupro = compute_pro(gt_mask_np, scores)
         print('PRO AUC: {:.3f}'.format(aupro))
 
-        # Machine-parseable result row for aggregation by run_ablation.py (last two columns: scoring-stage ms / end-to-end ms)
+        # machine-readable result line for aggregation (last two columns: scoring-stage ms / end-to-end ms)
         print('RESULT,%s,%s,%s,%d,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f' % (
-            args.embed_mode, args.ldcf_variant, class_name, args.seed,
+            args.embed_mode, args.ldcf_variant + ('_simam' if args.gate == 'simam' else '') + ('_low' if args.low_simam else '') + ('_E' if args.energy_ch else '') + ('_F3' if args.add_f3 else '') + ('_A2' if args.arch2 else '') + ('' if args.arch2_ablate == 'none' else '_' + args.arch2_ablate), class_name, args.seed,
             img_roc_auc, per_pixel_rocauc, f1, aupro, per_image_ms, e2e_ms))
 
         if args.dump_scores:
-            # Save the "smoothed, not min-max normalized" raw score maps, convenient for the label-free deployment threshold
+            # store the raw score maps (smoothed, without min-max normalisation) for the label-free deployment threshold
             dump_dir = os.path.join(args.save_path, 'scores_dump')
             os.makedirs(dump_dir, exist_ok=True)
             amaps_raw = score_map.astype(np.float32)                       # (N, H, W)
@@ -700,16 +888,28 @@ def main():
             np.savez_compressed(out_npz, amaps=amaps_raw, masks=masks_bin,
                                 labels=labels_arr, imgs=imgs_u8,
                                 train_amaps=(train_amaps if train_amaps is not None
-                                             else np.zeros((0, 1, 1), np.float32)))
+                                             else np.zeros((0, 1, 1), np.float32)),
+                                calib_names=np.array(calib_names))
             print('dumped scores to: %s' % out_npz)
 
         fig_pixel_rocauc.plot(fpr, tpr, label='%s ROCAUC: %.3f' % (class_name, per_pixel_rocauc), linewidth=4)
         if not args.no_plot:
-            save_dir = args.save_path + '/' + f'pictures_{args.arch}'
-            os.makedirs(save_dir, exist_ok=True)
-            # scores are already min-max normalized to [0,1] for this class; the fixed scale keeps colors consistent across images/classes
-            plot_fig(test_imgs, scores, gt_mask_list, threshold, save_dir, class_name,
-                     vmin=0.0, vmax=1.0, px_per_mm=args.px_per_mm)
+            # colour scale: percentiles vis_low and vis_pct of all test scores (shared by all figures, comparable; no labels used)
+            vmin_v = float(np.percentile(scores, args.vis_low))
+            vmax_v = float(np.percentile(scores, args.vis_pct))
+            print('| vis colour scale: [%.3f, %.3f] (%.1f%%, %.1f%% percentiles) |' % (vmin_v, vmax_v, args.vis_low, args.vis_pct))
+            sets = {'both': [('', False), ('_inset', True)], 'none': [('', False)], 'only': [('_inset', True)]}[args.inset]
+            for sub, ins in sets:   # without insets -> pictures_<arch>; with insets -> pictures_<arch>_inset
+                save_dir = args.save_path + '/' + f'pictures_{args.arch}{sub}'
+                os.makedirs(save_dir, exist_ok=True)
+                plot_fig(test_imgs, scores, gt_mask_list, threshold, save_dir, class_name,
+                         vmin=vmin_v, vmax=vmax_v, px_per_mm=args.px_per_mm, inset=ins)
+
+        if args.vis_ldg and ldg_diff:
+            ldcf1.keep = False
+            plot_ldg(test_imgs, torch.cat(ldg_diff, 0), torch.cat(ldg_attn, 0), scores, gt_mask, np.asarray(gt_list),
+                     os.path.join(args.save_path, 'pictures_ldg_%s' % args.arch), class_name,
+                     args.vis_low, args.vis_pct)
 
     print('Average ROCAUC: %.3f' % np.mean(total_roc_auc))
     fig_img_rocauc.set_title('Average image ROCAUC: %.3f' % np.mean(total_roc_auc), fontsize=28)
@@ -739,18 +939,88 @@ def main():
     fig.savefig(os.path.join(args.save_path, 'roc_curve.png'), dpi=100)
 
 
+
+def plot_ldg(test_imgs, diff, attn, scores, gt_mask, labels, save_dir, class_name, vis_low, vis_pct):
+    """Visualisation for the reviewers: difference map |x_h-x_l| (channel mean), gate A and final anomaly map.
+    Also reports the means inside / outside the scratches on defective images, showing how the gate responds to scratches and to normal texture."""
+    os.makedirs(save_dir, exist_ok=True)
+    H, W = scores.shape[1:]
+    up = lambda t: F.interpolate(t, size=(H, W), mode='bilinear', align_corners=False)[:, 0].numpy()
+    D, A = up(diff.float()), up(attn.float())
+    gt = gt_mask.reshape(len(scores), H, W).astype(bool)
+    # ---- quantitative: inside vs outside the scratches on defective images; normal images overall ----
+    pos = np.where(labels == 1)[0]
+    neg = np.where(labels == 0)[0]
+    def stat(M):
+        inside = np.concatenate([M[i][gt[i]] for i in pos if gt[i].any()])
+        outside = np.concatenate([M[i][~gt[i]] for i in pos if gt[i].any()])
+        normal = M[neg].ravel() if len(neg) else np.array([np.nan])
+        return inside.mean(), outside.mean(), normal.mean()
+    for name, M in [('difference |x_h-x_l|', D), ('gate A', A), ('anomaly map', scores)]:
+        a, b, c = stat(M)
+        print('| %s | %-22s | scratch %.4f | background (defective imgs) %.4f | normal imgs %.4f | ratio %.2f |'
+              % (class_name, name, a, b, c, a / max(b, 1e-12)))
+    # ---- image selection: 2 most strongly textured normal images + 2 weakest scratches ----
+    imgs = np.stack([denormalization(im) for im in test_imgs])
+    tex = np.array([imgs[i].std() for i in range(len(imgs))])
+    def take(order, k=2):                            # take k images in order, skipping images identical (or nearly identical) to those already selected
+        out = []
+        for i in order:
+            if all(np.abs(imgs[i].astype(np.float32) - imgs[j].astype(np.float32)).mean() > 1.0 for j in out):
+                out.append(int(i))
+            if len(out) == k:
+                break
+        return out
+    pick_n = take(neg[np.argsort(tex[neg])[::-1]]) if len(neg) else []
+    contrast = np.array([scores[i][gt[i]].mean() - scores[i][~gt[i]].mean() if gt[i].any() else np.inf for i in pos])
+    pick_p = take(pos[np.argsort(contrast)]) if len(pos) else []
+    pick = pick_n + pick_p
+    lo = lambda M: (np.percentile(M, vis_low), np.percentile(M, vis_pct))
+    dl, dh = lo(D); sl, sh = lo(scores)
+    al, ah = np.percentile(A, 1.0), np.percentile(A, 99.5)   # the gate varies very little, so its display range is stretched; report the range in the caption
+    print('| %s | gate A display range: [%.3f, %.3f] |' % (class_name, al, ah))
+    titles = ['Input', 'Ground truth', 'Difference $|x_h-x_l|$', 'Gate $A$', 'Anomaly map']
+    def row(axs, i):
+        axs[0].imshow(imgs[i]); axs[1].imshow(gt[i], cmap='gray', vmin=0, vmax=1)
+        axs[2].imshow(D[i], cmap='jet', vmin=dl, vmax=dh)
+        axs[3].imshow(A[i], cmap='jet', vmin=al, vmax=ah)
+        axs[4].imshow(imgs[i]); axs[4].imshow(scores[i], cmap='jet', vmin=sl, vmax=sh, alpha=0.7)
+        for a in axs: a.set_xticks([]); a.set_yticks([])
+    if pick:
+        # full journal width ~17.4 cm (6.85 in), 9 pt fonts: final size when inserted without scaling
+        fig, ax = plt.subplots(len(pick), 5, figsize=(6.85, 1.42 * len(pick) + 0.25))
+        ax = np.atleast_2d(ax)
+        for r, i in enumerate(pick):
+            row(ax[r], i)
+            ax[r, 0].set_ylabel('Normal' if labels[i] == 0 else 'Weak scratch', fontsize=9)
+        for c in range(5):
+            ax[0, c].set_title(titles[c], fontsize=9)
+        fig.tight_layout(pad=0.3, w_pad=0.2, h_pad=0.3)
+        fig.savefig(os.path.join(save_dir, '%s_ldg_summary.png' % class_name), dpi=600)
+        fig.savefig(os.path.join(save_dir, '%s_ldg_summary.pdf' % class_name))
+        plt.close(fig)
+    for i in range(len(scores)):                      # one figure per test image
+        fig, ax = plt.subplots(1, 5, figsize=(16, 3.4))
+        row(ax, i)
+        for c in range(5):
+            ax[c].set_title(titles[c], fontsize=13)
+        fig.tight_layout()
+        fig.savefig(os.path.join(save_dir, '%s_%d.png' % (class_name, i)), dpi=150)
+        plt.close(fig)
+    print('| LDG visualisations saved to %s |' % save_dir)
+
 def plot_fig(test_img, scores, gts, threshold, save_dir, class_name,
              vmin=None, vmax=None, px_per_mm=None, inset=True, dpi=300):
     """
-    Publication-quality visualization (addressing review Comment 8):
-      - All figures share the same fixed color scale vmin/vmax (comparable across samples), with a shared colorbar;
-      - Automatically locates the defect region and draws a zoomed inset to reveal weak/small defects;
-      - Optional scale bar; requires px_per_mm;
-      - Larger font sizes, standardized titles, and does not modify the passed-in scores (avoids contaminating metrics).
+    Publication-quality visualisation:
+      - all figures share a fixed colour scale vmin/vmax (comparable across samples) and one colorbar;
+      - the defect region is located automatically and shown in a zoomed inset, to make weak/small defects visible;
+      - optional scale bar (requires px_per_mm);
+      - larger fonts and standard titles; the input scores are not modified (metrics are unaffected).
     """
     from mpl_toolkits.axes_grid1.inset_locator import inset_axes, mark_inset
     num = len(scores)
-    # Fixed, cross-sample-consistent color scale
+    # fixed colour scale, consistent across samples
     if vmin is None:
         vmin = float(np.min(scores))
     if vmax is None:
@@ -777,13 +1047,13 @@ def plot_fig(test_img, scores, gts, threshold, save_dir, class_name,
         ax_img[0].imshow(img)
         ax_img[1].imshow(gt, cmap='gray', vmin=0, vmax=1)
         ax_img[2].imshow(img)
-        im = ax_img[2].imshow(amap, cmap=cmap, norm=norm, alpha=0.55, interpolation='nearest')
+        im = ax_img[2].imshow(amap, cmap=cmap, norm=norm, alpha=0.7, interpolation='nearest')
         ax_img[3].imshow(mask, cmap='gray', vmin=0, vmax=1)
         ax_img[4].imshow(vis_img)
         for c in range(5):
             ax_img[c].set_title(titles[c], fontsize=13)
 
-        # ---- Zoomed inset: crop and magnify a block centered on the defect centroid (or the heatmap peak when no GT) ----
+        # ---- zoomed inset centred on the defect centroid (heat-map peak if no GT) ----
         if inset:
             if gt.sum() > 0:
                 ys, xs = np.where(gt > 0)
@@ -793,21 +1063,21 @@ def plot_fig(test_img, scores, gts, threshold, save_dir, class_name,
             half = max(H, W) // 6
             y0, y1 = max(0, cy - half), min(H, cy + half)
             x0, x1 = max(0, cx - half), min(W, cx + half)
-            # Place a zoomed inset in both the Input and Heat map columns
+            # one zoomed inset in each of the Input and Heat map columns
             for col, base in [(0, img), (2, None)]:
                 axins = inset_axes(ax_img[col], width='45%', height='45%', loc='lower right')
                 if base is not None:
                     axins.imshow(img)
                 else:
                     axins.imshow(img)
-                    axins.imshow(amap, cmap=cmap, norm=norm, alpha=0.55, interpolation='nearest')
+                    axins.imshow(amap, cmap=cmap, norm=norm, alpha=0.7, interpolation='nearest')
                 axins.set_xlim(x0, x1); axins.set_ylim(y1, y0)
                 axins.set_xticks([]); axins.set_yticks([])
                 for spine in axins.spines.values():
                     spine.set_edgecolor('yellow'); spine.set_linewidth(1.5)
                 mark_inset(ax_img[col], axins, loc1=2, loc2=4, fc='none', ec='yellow', lw=1.0)
 
-        # ---- Scale bar (requires px_per_mm) ----
+        # ---- scale bar (requires px_per_mm) ----
         if px_per_mm is not None:
             bar_mm = 1.0
             bar_px = bar_mm * px_per_mm
@@ -817,7 +1087,7 @@ def plot_fig(test_img, scores, gts, threshold, save_dir, class_name,
             ax_img[0].text(x_start + bar_px / 2, y_pos - H * 0.03, '%g mm' % bar_mm,
                            color='white', ha='center', va='bottom', fontsize=10)
 
-        # ---- Shared colorbar (unified scale) ----
+        # ---- shared colorbar (common scale) ----
         cbar_ax = fig_img.add_axes([0.915, 0.15, 0.012, 0.7])
         cb = fig_img.colorbar(im, cax=cbar_ax)
         cb.set_label('Anomaly score', fontsize=11)
@@ -836,8 +1106,7 @@ def denormalization(x):
 
 
 def embedding_concat(x, y):
-    """Vectorized version: removes the Python for loop and explicit zeros allocation, while keeping
-    numerics identical to the original implementation."""
+    """Vectorised version: no Python loop or explicit zeros allocation; numerically identical to the original implementation."""
     B, C1, H1, W1 = x.size()
     _, C2, H2, W2 = y.size()
     s = H1 // H2
@@ -884,8 +1153,7 @@ def calc_pro(binary_maps: ndarray, gt_masks: ndarray):
 
 
 def conv_custom(input_tensor, weights, bias=None):
-    """Use the functional F.conv2d instead of creating a new nn.Conv2d each time
-    (faster, no extra graph construction, no_grad friendly)."""
+    """Uses functional F.conv2d instead of creating a new nn.Conv2d each call (faster, no extra graph, no_grad friendly)."""
     kh, kw = weights.shape[2], weights.shape[3]
     if kh == 1 and kw == 1:
         padding = 0
@@ -899,8 +1167,7 @@ def conv_custom(input_tensor, weights, bias=None):
 def compute_pro(masks: ndarray, amaps: ndarray, num_th: int = 200) -> float:
     """
     Compute the area under the curve of per-region overlapping (PRO) with FPR from 0 to 0.3.
-    Optimization: each mask's connected components are labeled only once (no longer re-labeled per
-    threshold); results are collected into a list and turned into a DataFrame in one pass.
+    Optimisation: connected components of each mask are labelled once (not at every threshold); results are collected in a list and turned into a DataFrame once.
     """
     assert isinstance(amaps, ndarray), "type(amaps) must be ndarray"
     assert isinstance(masks, ndarray), "type(masks) must be ndarray"
@@ -910,7 +1177,7 @@ def compute_pro(masks: ndarray, amaps: ndarray, num_th: int = 200) -> float:
     assert set(np.unique(masks)).issubset({0, 1}), "masks must be binary {0, 1}"
     assert isinstance(num_th, int), "type(num_th) must be int"
 
-    # Pre-compute the connected components of each mask (unchanged inside the threshold loop)
+    # connected components of each mask, computed once (unchanged across thresholds)
     region_list = [measure.regionprops(measure.label(m)) for m in masks]
     inverse_masks = 1 - masks
     inv_sum = inverse_masks.sum()
